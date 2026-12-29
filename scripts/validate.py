@@ -37,6 +37,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from urllib.parse import unquote
 
 MAX_DESCRIPTION = 1024
 WARN_DESCRIPTION = 600
@@ -321,10 +322,14 @@ def _clean_token(token: str) -> Optional[str]:
     return token
 
 
-def _link_target(target: str) -> Optional[str]:
+def _link_target(target: str, *, installed: bool = False) -> Optional[str]:
     if "://" in target or target.startswith(("#", "mailto:", "/", "~")):
         return None
     target = target.split("#", 1)[0].split("?", 1)[0]
+    if installed:
+        target = unquote(target)
+        if target.startswith(("/", "~")) or "\0" in target:
+            return None
     if not target or any(ch in PLACEHOLDER_CHARS for ch in target):
         return None
     if target.startswith("<") and target.endswith(">"):
@@ -332,10 +337,20 @@ def _link_target(target: str) -> Optional[str]:
     return target
 
 
-def _resolve(skill_dir: str, md_path: str, token: str) -> bool:
+def _resolve(skill_dir: str, md_path: str, token: str, *, boundary: Optional[str] = None,
+             document_only: bool = False) -> bool:
     want_dir = token.endswith("/")
     candidates = [os.path.join(os.path.dirname(md_path), token), os.path.join(skill_dir, token)]
+    if document_only:
+        candidates = candidates[:1]
     for cand in candidates:
+        if boundary is not None:
+            # Never satisfy a link with a file outside this installed bundle.
+            try:
+                if os.path.commonpath([boundary, os.path.realpath(cand)]) != boundary:
+                    continue
+            except ValueError:
+                continue
         if want_dir and os.path.isdir(cand):
             return True
         if not want_dir and os.path.exists(cand):
@@ -343,10 +358,11 @@ def _resolve(skill_dir: str, md_path: str, token: str) -> bool:
     return False
 
 
-def check_references(root: str, skill_dir: str, md_path: str, text: str) -> List[Finding]:
+def check_references(root: str, skill_dir: str, md_path: str, text: str, *, installed: bool = False) -> List[Finding]:
     rel = os.path.relpath(md_path, root).replace(os.sep, "/")
     findings: List[Finding] = []
     seen = set()
+    boundary = root if installed else None
 
     def report(token: str, line: int, level: str, what: str) -> None:
         key = (token, level)
@@ -361,13 +377,16 @@ def check_references(root: str, skill_dir: str, md_path: str, text: str) -> List
         if in_fence:
             for m in PROSE_PATH_RE.finditer(line):
                 token = _clean_token(m.group(1))
-                if token and not _resolve(skill_dir, md_path, token):
+                if token and not _resolve(skill_dir, md_path, token, boundary=boundary):
                     report(token, lineno, "WARN", "path in fenced code block")
             continue
-        for m in LINK_RE.finditer(line):
-            target = _link_target(m.group(1))
-            if target and not _resolve(skill_dir, md_path, target):
-                report(target, lineno, "ERROR", "linked path")
+        # Inline code often demonstrates Markdown that isn't a real link.
+        links = INLINE_CODE_RE.sub("", line) if installed else line
+        for m in LINK_RE.finditer(links):
+            target = _link_target(m.group(1), installed=installed)
+            if target and not _resolve(skill_dir, md_path, target, boundary=boundary, document_only=installed):
+                example = installed and re.fullmatch(r"\[(?:title|label|text)\]\(url\)", m.group(0), re.I)
+                report(target, lineno, "WARN" if example else "ERROR", "linked path")
         rest = []
         last = 0
         for m in INLINE_CODE_RE.finditer(line):
@@ -375,13 +394,13 @@ def check_references(root: str, skill_dir: str, md_path: str, text: str) -> List
             last = m.end()
             for chunk in re.split(r"[\s\"'`()\[\]{}|;&=,]+", m.group(1)):
                 token = _clean_token(chunk)
-                if token and not _resolve(skill_dir, md_path, token):
-                    report(token, lineno, "ERROR", "inline-code path")
+                if token and not _resolve(skill_dir, md_path, token, boundary=boundary):
+                    report(token, lineno, "WARN" if installed else "ERROR", "inline-code path")
         rest.append(line[last:])
         prose = LINK_RE.sub(" ", "".join(rest))
         for m in PROSE_PATH_RE.finditer(prose):
             token = _clean_token(m.group(1))
-            if token and not _resolve(skill_dir, md_path, token):
+            if token and not _resolve(skill_dir, md_path, token, boundary=boundary):
                 report(token, lineno, "WARN", "path in prose")
     return findings
 
@@ -705,6 +724,50 @@ def validate_repo(root: str, denylist_path: Optional[str] = None,
     return report
 
 
+def validate_installed(root: str) -> Report:
+    """Inspect installed skill documents offline, without repository conventions."""
+    report = Report(file_source="installed")
+    root = os.path.realpath(root)
+
+    def unreadable(exc: OSError) -> None:
+        path = os.path.relpath(exc.filename or root, root)
+        report.findings.append(error("unreadable", path, str(exc.strerror)))
+
+    for directory, dirs, files in os.walk(root, onerror=unreadable):
+        dirs[:] = sorted(d for d in dirs if d != ".git" and not os.path.islink(os.path.join(directory, d)))
+        entry = os.path.join(directory, "SKILL.md")
+        if "SKILL.md" not in files:
+            continue
+        if os.path.islink(entry) or not os.path.isfile(entry):
+            report.findings.append(error("invalid-entry", os.path.relpath(entry, root), "expected a regular file"))
+            continue
+        report.skills.append(os.path.relpath(directory, root).replace(os.sep, "/"))
+        docs = [entry]
+        refs = os.path.join(directory, "references")
+        if "references" in dirs:
+            for folder, children, names in os.walk(refs, onerror=unreadable):
+                children[:] = sorted(d for d in children if d != ".git" and not os.path.islink(os.path.join(folder, d))
+                                     and not os.path.isfile(os.path.join(folder, d, "SKILL.md")))
+                docs.extend(os.path.join(folder, n) for n in sorted(names) if n.lower().endswith(".md"))
+        for path in docs:
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            try:
+                text = read_text(path)
+            except OSError as exc:
+                unreadable(exc)
+                continue
+            report.files_scanned += 1
+            if text is None:
+                report.findings.append(error("binary", os.path.relpath(path, root), "expected Markdown text"))
+            else:
+                report.findings.extend(check_references(root, directory, path, text, installed=True))
+    if not report.skills:
+        report.findings.append(error("skills-empty", ".", "no installed SKILL.md found"))
+    report.findings.sort(key=lambda f: (LEVEL_ORDER[f.level], f.path, f.line, f.code, f.message))
+    return report
+
+
 def default_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -712,6 +775,8 @@ def default_root() -> str:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Validate the skills repository (stdlib only).")
     parser.add_argument("--root", default=default_root(), help="repository root (default: parent of scripts/)")
+    parser.add_argument("--installed", action="store_true",
+                        help="check local links in installed skills under --root, without repository checks")
     parser.add_argument("--denylist", default=None, help="path to the denylist file (default: <root>/%s)" % DENYLIST_FILE)
     parser.add_argument("--allow-email", action="append", default=[], metavar="EMAIL",
                         help="allow this email address, or a domain suffix such as @example.com (repeatable)")
@@ -727,8 +792,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("validate: root %s is not a directory" % root, file=sys.stderr)
         return 2
 
-    report = validate_repo(root, denylist_path=args.denylist, email_allowlist=args.allow_email,
-                           use_git=not args.no_git, home_allowlist=args.allow_home)
+    if args.installed:
+        if args.denylist or args.allow_email or args.allow_home:
+            parser.error("--installed only checks links and cannot apply content rules")
+        report = validate_installed(root)
+    else:
+        report = validate_repo(root, denylist_path=args.denylist, email_allowlist=args.allow_email,
+                               use_git=not args.no_git, home_allowlist=args.allow_home)
     errors, warnings = report.errors, report.warnings
     failed = bool(errors) or (args.strict and bool(warnings))
 
@@ -744,7 +814,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print("validate: %s" % root)
     print("  skills: %d (%s)" % (len(report.skills), ", ".join(report.skills) or "none"))
     print("  files scanned: %d (%s)" % (report.files_scanned, "git ls-files -co --exclude-standard" if report.file_source == "git" else "directory walk"))
-    if report.denylist_entries:
+    if args.installed:
+        print("  scope: installed skill links only")
+    elif report.denylist_entries:
         print("  denylist: %d entries from %s" % (report.denylist_entries, os.path.relpath(report.denylist_path, root)))
     else:
         print("  denylist: none (%s not found; copy %s to enable)" % (DENYLIST_FILE, DENYLIST_EXAMPLE))

@@ -516,6 +516,77 @@ class CliTests(FixtureCase):
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         return proc.returncode, proc.stdout, proc.stderr
 
+    def installed(self, root):
+        code, out, err = self.cli("--installed", "--root", root, "--json")
+        self.assertIn(code, (0, 1), err)
+        return code, json.loads(out)
+
+    def test_installed_without_plugin_manifests(self):
+        code, result = self.installed(self.skill)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["skills"], ["."])
+        self.assertEqual(result["files_scanned"], 2)
+
+    def test_installed_nested_and_missing_guide(self):
+        write(os.path.join(self.root, ".extras", "sub", "SKILL.md"), "# sub\n[guide](guide.md#section)")
+        code, result = self.installed(self.root)
+        self.assertEqual(code, 1)
+        self.assertEqual(result["errors"], 1)
+        self.assertEqual(result["skills"], [".extras/sub", "skills/good-skill"])
+        self.assertEqual(result["findings"][0]["line"], 2)
+        write(os.path.join(self.root, ".extras", "sub", "guide.md"), "ok")
+        self.assertEqual(self.installed(self.root)[0], 0)
+
+    def test_installed_examples_and_optional_outputs_are_advisory(self):
+        write(self.skill_path("SKILL.md"), "[Title](URL) [link](https://example.org)\n"
+              "If `references/local.md` exists, use it.\nCreate `assets/output.png`.\n"
+              "Example: `[file](missing.md)`\n")
+        code, result = self.installed(self.skill)
+        self.assertEqual(code, 0, result)
+        self.assertGreaterEqual(result["warnings"], 2)
+
+    def test_installed_fails_on_escaping_and_symlinked_paths(self):
+        write(os.path.join(self.tmp, "outside.md"), "[hidden](ghost.md)")
+        os.symlink(os.path.join(self.tmp, "outside.md"), self.skill_path("references", "other.md"))
+        write(self.skill_path("SKILL.md"), "[out](../../../outside.md) [out](references/other.md)")
+        code, result = self.installed(self.skill)
+        self.assertEqual(code, 1)
+        self.assertEqual(result["errors"], 2)
+        self.assertNotIn("ghost.md", json.dumps(result))
+
+    def test_installed_empty_and_symlinked_entrypoint(self):
+        target = os.path.join(self.tmp, "empty")
+        os.mkdir(target)
+        os.symlink(self.skill_path("SKILL.md"), os.path.join(target, "SKILL.md"))
+        self.assertEqual(self.installed(target)[0], 1)
+
+    def test_installed_resolves_encoded_names_and_nested_references(self):
+        write(self.skill_path("references", "space here.md"), "hello")
+        write(self.skill_path("references", "guide.md"), "[file](space%20here.md)\n[missing](other.md)")
+        code, result = self.installed(self.skill)
+        self.assertEqual(code, 1)
+        self.assertEqual(result["errors"], 1)
+        self.assertIn("other.md", result["findings"][0]["message"])
+
+    def test_installed_required_link_named_path_is_not_an_example(self):
+        write(self.skill_path("SKILL.md"), "[Docs](path) [site](URL) [sample](%3Cname%3E.md)")
+        code, result = self.installed(self.skill)
+        self.assertEqual(code, 1)
+        self.assertEqual([f["message"].split()[-1] for f in result["findings"]], ["URL", "path"])
+
+    def test_installed_resolves_siblings_only_inside_selected_root(self):
+        write(os.path.join(self.root, "skills", "another", "SKILL.md"), "another")
+        write(self.skill_path("SKILL.md"), "[another](../another/SKILL.md)")
+        self.assertEqual(self.installed(self.skill)[0], 1)
+        self.assertEqual(self.installed(self.root)[0], 0)
+
+    def test_installed_rejects_repository_only_rules(self):
+        self.assertEqual(self.cli("--installed", "--denylist", "x")[0], 2)
+
+    def test_installed_link_relative_to_document(self):
+        write(self.skill_path("references", "guide.md"), "[local](SKILL.md)")
+        self.assertEqual(self.installed(self.skill)[0], 1)
+
     def test_clean_exit_zero(self):
         code, out, err = self.cli()
         self.assertEqual(code, 0, out + err)

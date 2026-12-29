@@ -191,6 +191,29 @@ version, judged by a separate model:
 
 Every skill ships its offline test suite; run them all with `scripts/run-all-tests.sh`. They run in CI on macOS and Linux together with `scripts/validate.py`.
 
+## Check an installed skill
+
+To catch guides missing from a release, point the validator at the unpacked
+installation. You only need Python 3.8+ and `scripts/validate.py`.
+
+```sh
+python3 scripts/validate.py --installed --root skills
+```
+
+Use a single skill directory to check a standalone install, or its parent
+to allow links to sibling skills in the same bundle. The checker reads
+`SKILL.md` and Markdown under each skill's `references/` directory. It
+resolves simple relative Markdown links from the document containing them.
+For example, if a guide linked from the entry point is missing, the check
+reports the file and line and exits with status 1. Restore the guide or
+fix the link and rerun the command.
+
+Paths in prose and code examples are advisory. Add `--strict` to fail on
+warnings or `--json` for CI. The check runs offline without executing skill
+scripts. It skips external URLs, site-root URLs, anchors and symlinked
+directories. It does not check plugin manifests or scan content for secrets.
+Omit `--installed` to run the full repository checks.
+
 ## Contributing
 
 Run `scripts/run-all-tests.sh` and `python3 scripts/validate.py` before opening a pull
